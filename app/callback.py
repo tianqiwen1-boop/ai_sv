@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import requests
 
@@ -15,6 +16,9 @@ class BackendCallbackClient:
     def __init__(self, config: ServiceConfig) -> None:
         self._config = config
         self._session = requests.Session()
+        # The callback carries a service credential; never inherit ambient
+        # HTTP(S)_PROXY settings that could receive that header.
+        self._session.trust_env = False
         self._session.headers.update(
             {
                 "Content-Type": "application/json",
@@ -22,10 +26,11 @@ class BackendCallbackClient:
             }
         )
 
-    def processing(self, task_id: str) -> None:
+    def processing(self, task_id: str, trace_id: str | None = None) -> None:
         self._send(
             CallbackPayload(
                 taskId=task_id,
+                traceId=trace_id,
                 status="PROCESSING",
                 aiImageUrl=None,
                 errorMessage=None,
@@ -49,10 +54,13 @@ class BackendCallbackClient:
         final_grid_height: int | None = None,
         perfect_pixel_status: str | None = None,
         perfect_pixel_error: str | None = None,
+        pattern_result: dict[str, Any] | None = None,
+        trace_id: str | None = None,
     ) -> None:
         self._send(
             CallbackPayload(
                 taskId=task_id,
+                traceId=trace_id,
                 status="SUCCESS",
                 aiImageUrl=image_url,
                 aiImageKey=image_key,
@@ -67,14 +75,16 @@ class BackendCallbackClient:
                 finalGridHeight=final_grid_height,
                 perfectPixelStatus=perfect_pixel_status,
                 perfectPixelError=perfect_pixel_error,
+                patternResult=pattern_result,
                 errorMessage=None,
             )
         )
 
-    def failed(self, task_id: str, error_message: str) -> None:
+    def failed(self, task_id: str, error_message: str, *, trace_id: str | None = None) -> None:
         self._send(
             CallbackPayload(
                 taskId=task_id,
+                traceId=trace_id,
                 status="FAILED",
                 aiImageUrl=None,
                 errorMessage=error_message[:2000],
@@ -89,18 +99,19 @@ class BackendCallbackClient:
                 self._config.callback_url,
                 json=body,
                 timeout=self._config.callback_timeout_seconds,
+                allow_redirects=False,
             )
             if not (200 <= resp.status_code < 300):
-                raise RuntimeError(f"回调 HTTP 状态异常: {resp.status_code}, body={resp.text[:500]}")
+                raise RuntimeError(f"CALLBACK_HTTP_{resp.status_code}")
 
             try:
                 data = resp.json()
             except ValueError as exc:
-                raise RuntimeError(f"回调响应不是 JSON: {resp.text[:500]}") from exc
+                raise RuntimeError("CALLBACK_INVALID_JSON") from exc
 
             code = data.get("code")
             if code != 0:
-                raise RuntimeError(f"回调业务失败: code={code}, body={data}")
+                raise RuntimeError("CALLBACK_BUSINESS_REJECTED")
 
         try:
             retry_call(
@@ -114,6 +125,9 @@ class BackendCallbackClient:
                 "回调最终失败 taskId=%s status=%s error=%s",
                 payload.taskId,
                 payload.status,
-                exc,
+                type(exc).__name__,
             )
             raise
+
+    def send_payload(self, payload: CallbackPayload) -> None:
+        self._send(payload)

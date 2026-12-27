@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1.7
+FROM python:3.12-slim
+WORKDIR /app
+ARG APP_UID=10001
+# The CPU pattern experience stays disabled unless deployment explicitly opts in.
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AI_SERVICE_CONFIG=/app/config/config.beta.yaml TEMP_BETA_LEDGER_PATH=/app/runtime/temp-beta.sqlite3 TEMP_BETA_PATTERN_PREVIEW_ENABLED=false TEMP_BETA_PATTERN_LONG_AXIS=40
+COPY requirements-beta.txt ./requirements-beta.txt
+RUN --mount=type=bind,source=wheels,target=/wheelhouse,readonly \
+    pip install --no-cache-dir --no-index --find-links=/wheelhouse -r requirements-beta.txt \
+    && useradd --uid "${APP_UID}" --create-home bean \
+    && mkdir -p /app/runtime \
+    && chown bean:bean /app/runtime
+COPY app/__init__.py app/beta_images.py app/beta_ledger.py app/beta_prompts.py app/callback.py app/config.py app/consumer.py app/errors.py app/generator.py app/logging_config.py app/main_beta.py app/main_provider_canary.py app/models.py app/prompt.py app/provider_canary.py app/retry.py app/secret_preflight.py app/storage.py app/task_deadline.py app/temp_beta.py ./app/
+COPY app/providers/__init__.py app/providers/base.py app/providers/gemini.py app/providers/jimeng.py app/providers/seedream.py app/providers/mock.py ./app/providers/
+COPY app/provider_cost.py app/beta_styles.py ./app/
+COPY app/domestic_background.py app/pattern_source_policy.py ./app/
+COPY app/assets/ai-preview-label.ttf app/assets/ai-preview-label.OFL.txt ./app/assets/
+COPY app/pattern_compiler.py ./app/
+COPY app/providers/retrodiffusion.py ./app/providers/
+COPY app/pattern_converter/__init__.py app/pattern_converter/color.py app/pattern_converter/core.py app/pattern_converter/mard291.json app/pattern_converter/models.py app/pattern_converter/palette.py app/pattern_converter/pixel_grid.py app/pattern_converter/product_contract.py app/pattern_converter/render.py app/pattern_converter/source_gate.py ./app/pattern_converter/
+COPY temp_beta_evidence/FIXED_SYNTHETIC_SOURCE.png ./fixtures/FIXED_SYNTHETIC_SOURCE.png
+COPY config/config.beta.yaml ./config/config.beta.yaml
+USER bean
+VOLUME ["/app/runtime"]
+CMD ["python", "-m", "app.main_beta"]

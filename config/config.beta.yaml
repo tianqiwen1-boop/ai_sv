@@ -1,0 +1,162 @@
+# Candidate configuration: external secrets only; no real account/domain values.
+service:
+  overseas_provider_enabled: ${OVERSEAS_PROVIDER_ENABLED:false}
+  overseas_fallback_enabled: ${OVERSEAS_FALLBACK_ENABLED:false}
+  name: bean-pattern-temp-ai-beta
+  log_level: INFO
+  callback_url: ${CALLBACK_URL:}
+  callback_token: ${AI_CALLBACK_TOKEN:}
+  callback_timeout_seconds: 5
+  callback_max_retries: 2
+  callback_retry_interval_seconds: 1
+  default_model: ${AI_BETA_DEFAULT_MODEL:jimeng-t2i-v40}
+  # Must match Java AI_TASK_TIMEOUT_MINUTES (default 15 minutes). Old queue
+  # messages derive their absolute deadline from createdAt plus this value.
+  task_timeout_seconds: ${AI_TASK_TIMEOUT_SECONDS:900}
+  temp_beta_enabled: ${TEMP_BETA_ENABLED:false}
+  temp_beta_local_mode: ${TEMP_BETA_LOCAL_MODE:false}
+  temp_beta_ledger_path: ${TEMP_BETA_LEDGER_PATH:runtime/temp-beta.sqlite3}
+  # Optional best-effort CPU grid. It never changes AI_DESIGN_PREVIEW status.
+  temp_beta_pattern_preview_enabled: ${TEMP_BETA_PATTERN_PREVIEW_ENABLED:false}
+  # Worker capability preflight only. Each accepted task's validated grid snapshot
+  # remains authoritative; this value never rewrites an already queued task.
+  temp_beta_pattern_long_axis: ${TEMP_BETA_PATTERN_LONG_AXIS:40}
+  # Java request budget, additionally capped by each task's absolute deadline.
+  # Python cleanflat is retained only as an offline legacy module, never a Beta route.
+  temp_beta_pattern_engine: ${TEMP_BETA_PATTERN_ENGINE:JAVA_STABLE_V1}
+  temp_beta_pattern_timeout_seconds: ${TEMP_BETA_PATTERN_TIMEOUT_SECONDS:20}
+  # Inert until Java freezes backgroundRemovalRecipe on a newly priced task.
+  # Requires separate CI service/permission and privacy/cost review; no auto-enable.
+  temp_beta_background_removal_enabled: ${TEMP_BETA_BACKGROUND_REMOVAL_ENABLED:false}
+  temp_beta_background_removal_timeout_seconds: ${TEMP_BETA_BACKGROUND_REMOVAL_TIMEOUT_SECONDS:25}
+  temp_beta_background_removal_cost_cny: ${TEMP_BETA_BACKGROUND_REMOVAL_COST_CNY:0.02}
+rabbitmq:
+  host: ${RABBITMQ_HOST:localhost}
+  port: ${RABBITMQ_PORT:5672}
+  virtual_host: ${RABBITMQ_VHOST:/}
+  username: ${RABBITMQ_USERNAME:bean-beta}
+  password: ${RABBITMQ_PASSWORD:}
+  queue_name: ${AI_QUEUE_NAME:ai.generate.request.beta}
+  prefetch_count: 1
+  reconnect_interval_seconds: 5
+  retry_enabled: false
+  # Callback recovery is a persistent outbox, independent of broker retry configuration.
+storage:
+  endpoint: ${S3_ENDPOINT:}
+  access_key: ${S3_ACCESS_KEY:}
+  secret_key: ${S3_SECRET_KEY:}
+  bucket: ${S3_BUCKET:}
+  region: ${S3_REGION:ap-guangzhou}
+  public_base_url: ${S3_PUBLIC_BASE_URL:}
+  key_prefix: ai-beta/
+  path_style_access: ${S3_PATH_STYLE_ACCESS:false}
+  url_include_bucket: ${S3_URL_INCLUDE_BUCKET:false}
+  upload_max_retries: 2
+  upload_retry_interval_seconds: 1
+  presign_ttl_seconds: 3600
+download:
+  max_retries: 1
+  retry_interval_seconds: 1
+  timeout_seconds: 20
+  allowed_source_hosts: ${AI_BETA_SOURCE_HOSTS:}
+  allowed_result_hosts: ${AI_BETA_RESULT_HOSTS:}
+  max_bytes: 10485760
+  max_pixels: 25000000
+  max_dimension: 2048
+  # Worker capability only. V2 also requires a server-frozen task snapshot.
+  # Absent task policy stays V1; previews still use max_dimension.
+  pattern_source_policy: ${AI_PATTERN_SOURCE_POLICY:PATTERN_SOURCE_RESIZE_V1}
+providers:
+  jimeng:
+    type: jimeng
+    enabled: ${JIMENG_ENABLED:false}
+    base_url: visual.volcengineapi.com
+    api_key: ${VOLC_ACCESS_KEY_ID:}
+    api_secret: ${VOLC_SECRET_ACCESS_KEY:}
+  seedream:
+    type: seedream
+    enabled: ${SEEDREAM_ENABLED:false}
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    api_key: ${ARK_API_KEY:}
+  gemini:
+    type: gemini
+    enabled: ${GEMINI_ENABLED:false}
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    api_key: ${GEMINI_API_KEY:}
+  mock:
+    type: mock
+    enabled: ${MOCK_PROVIDER_ENABLED:false}
+  retrodiffusion:
+    type: retrodiffusion
+    enabled: ${RETRO_DIFFUSION_ENABLED:false}
+    base_url: https://api.retrodiffusion.ai/v2
+    api_key: ${RETRO_DIFFUSION_API_KEY:}
+models:
+  jimeng-t2i-v40:
+    provider: jimeng
+    enabled: true
+    # Official Jimeng Image Generation 4.0 request key.
+    req_key: t2i_v40_jimeng
+    extra:
+      scale: 0.5
+      poll_interval_seconds: 2
+      timeout_seconds: 240
+      estimated_cost: ${JIMENG_ESTIMATED_COST:}
+      currency: CNY
+  seedream-4-5:
+    provider: seedream
+    enabled: true
+    req_key: doubao-seedream-4-5-251128
+    extra:
+      # New style requests have an independent gate; legacy no-style tasks
+      # keep the existing provider/model availability rules.
+      style_enabled: ${AI_STYLE_CARTOON_ENABLED:false}
+      size: 2K
+      output_format: png
+      response_format: b64_json
+      watermark: false
+      sequential_image_generation: disabled
+      timeout_seconds: 180
+      estimated_cost: ${SEEDREAM_ESTIMATED_COST:0.25}
+      currency: CNY
+  gemini-2.5-flash-image:
+    provider: gemini
+    enabled: true
+    req_key: gemini-2.5-flash-image
+    extra:
+      timeout_seconds: 180
+      estimated_cost: 0.04
+      currency: USD
+  mock-image-beta:
+    provider: mock
+    enabled: true
+    req_key: mock-image-beta
+    extra:
+      estimated_cost: 0
+      currency: CNY
+  rd-pro-pixelate:
+    provider: retrodiffusion
+    enabled: true
+    req_key: rd_pro__pixelate
+    extra:
+      style_enabled: ${AI_STYLE_FINE_PIXEL_ENABLED:false}
+      remote_model: rd_pro__pixelate
+      width: 256
+      height: 256
+      timeout_seconds: 600
+      poll_interval_seconds: 2
+      estimated_cost: ${RETRO_DIFFUSION_ESTIMATED_COST:0.18}
+      currency: USD
+  rd-plus-retro:
+    provider: retrodiffusion
+    enabled: ${AI_STYLE_RETRO_PIXEL_ENABLED:false}
+    req_key: rd_plus__retro
+    extra:
+      style_enabled: ${AI_STYLE_RETRO_PIXEL_ENABLED:false}
+      remote_model: rd_plus__retro
+      width: 256
+      height: 256
+      timeout_seconds: 600
+      poll_interval_seconds: 2
+      estimated_cost: ${RETRO_DIFFUSION_RETRO_ESTIMATED_COST:0.06}
+      currency: USD

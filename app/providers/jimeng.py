@@ -14,14 +14,46 @@ from app.config import DownloadConfig, ModelConfig, ProviderConfig
 from app.errors import ConfigError, NonRetryableError
 from app.models import GenerateMessage
 from app.prompt import append_negative_prompt, build_final_prompt, build_negative_prompt
-from app.providers.base import ImageProvider
+from app.providers.base import ImageProvider, ProviderCapabilities, ProviderJob
 from app.retry import retry_call
+from app.task_deadline import remaining_budget_seconds
 
 logger = logging.getLogger(__name__)
 
 
+class _OfficialVisualSession(requests.Session):
+    """The upstream SDK defaults to HTTP; the beta always pins official HTTPS."""
+    def __init__(self):
+        super().__init__()
+        self.trust_env = False
+        self.operation_timeout_seconds: float | None = None
+
+    def request(self, method, url, **kwargs):
+        from urllib.parse import urlsplit
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.hostname != "visual.volcengineapi.com" or parsed.port not in (None, 443):
+            raise NonRetryableError("PROVIDER_REJECTED")
+        kwargs["allow_redirects"] = False
+        budget = self.operation_timeout_seconds
+        if budget is None:
+            kwargs["timeout"] = (10, 20)
+        else:
+            budget = max(0.002, min(30.0, float(budget)))
+            connect = min(10.0, max(0.001, budget / 2.0))
+            kwargs["timeout"] = (connect, max(0.001, budget - connect))
+        return super().request(method, url, **kwargs)
+
+
 class JimengProvider(ImageProvider):
-    """即梦图片生成 4.0（jimeng_t2i_v40）。"""
+    """即梦图片生成 4.0（official req_key=t2i_v40_jimeng）。"""
+
+    CAPABILITIES = ProviderCapabilities(
+        image_to_image=True,
+        reference_image_generation=True,
+        execution_mode="ASYNCHRONOUS",
+        reference_strength=True,
+        negative_prompt=True,
+    )
 
     def __init__(self, download_config: DownloadConfig) -> None:
         super().__init__(download_config)
@@ -31,6 +63,70 @@ class JimengProvider(ImageProvider):
         if provider.name not in self._visual_cache:
             self._visual_cache[provider.name] = self._build_client(provider)
         return self._visual_cache[provider.name]
+
+    def submit(self, message, model, provider, *, source_bytes=None, deadline_epoch=None):
+        # Retain the deployed official adapter and its documented URL input.
+        # The beta handler uploads the normalized, EXIF-free source first.
+        if (provider.base_url or "visual.volcengineapi.com") != "visual.volcengineapi.com":
+            raise NonRetryableError("PROVIDER_REJECTED")
+        if not message.imageUrl:
+            raise NonRetryableError("SOURCE_REQUIRED")
+        remaining = remaining_budget_seconds(deadline_epoch)
+        client = self._get_client(provider)
+        client.set_scheme("https")
+        client.session = _OfficialVisualSession()
+        client.session.operation_timeout_seconds = remaining
+        client.set_connection_timeout(10)
+        client.set_socket_timeout(20)
+        from app.beta_prompts import mode_prompt
+        prompt = append_negative_prompt(
+            mode_prompt(message.mode),
+            build_negative_prompt(message.negativePromptTemplate),
+        )
+        scale = (
+            float(message.referenceStrength)
+            if message.referenceStrength is not None
+            else float(model.extra.get("scale", 0.5))
+        )
+        try:
+            task = self._submit_task(client=client, model=model, prompt=prompt, image_url=message.imageUrl,
+                scale=scale, force_single=True)
+            return ProviderJob(task, status="PENDING")
+        except Exception as exc:
+            raise NonRetryableError("PROVIDER_SUBMIT_UNCERTAIN") from exc
+
+    def query(self, job, model, provider, *, timeout_seconds=None):
+        try:
+            client = self._get_client(provider)
+            if isinstance(client.session, _OfficialVisualSession):
+                client.session.operation_timeout_seconds = timeout_seconds
+            result = client.cv_sync2async_get_result({"req_key": model.req_key,
+                "task_id": job.id, "req_json": self._req_json(True)})
+            if result.get("code") != 10000:
+                raise NonRetryableError("PROVIDER_FAILED")
+            status = (result.get("data") or {}).get("status")
+            if status == "done":
+                return ProviderJob(job.id, extra={"url": self._extract_image_url(result)})
+            if status in {"not_found", "expired", "failed", "error"}:
+                raise NonRetryableError("PROVIDER_FAILED")
+            return ProviderJob(job.id, status="RUNNING")
+        except NonRetryableError:
+            raise
+        except Exception as exc:
+            raise NonRetryableError("PROVIDER_UNAVAILABLE") from exc
+
+    def fetch_result(self, job, model, provider, *, deadline_epoch=None):
+        from app.beta_images import fetch_image, normalize_pattern_source
+        remaining_budget_seconds(deadline_epoch)
+        return normalize_pattern_source(
+            fetch_image(
+                job.extra["url"],
+                self._download_config,
+                source=False,
+                deadline_epoch=deadline_epoch,
+            ),
+            self._download_config,
+        )
 
     @staticmethod
     def _build_client(provider: ProviderConfig) -> VisualService:
@@ -42,6 +138,7 @@ class JimengProvider(ImageProvider):
             )
 
         svc = VisualService()
+        svc.set_scheme("https")
         svc.set_ak(ak)
         svc.set_sk(sk)
         if provider.base_url:
@@ -56,24 +153,27 @@ class JimengProvider(ImageProvider):
     ) -> bytes:
 
         prompt = append_negative_prompt(
-            build_final_prompt(message.promptTemplate, message.userPrompt),
+            build_final_prompt(
+                message.promptTemplate,
+                message.userPrompt,
+                message.sizeMode,
+            ),
             build_negative_prompt(message.negativePromptTemplate),
         )
         extra = model.extra
         scale = float(extra.get("scale", 0.5))
-        force_single = int(extra.get("force_single", 1))
+        force_single = bool(extra.get("force_single", True))
         poll_interval = float(extra.get("poll_interval_seconds", 2))
         timeout_seconds = float(extra.get("timeout_seconds", 300))
         return_url = bool(extra.get("return_url", True))
 
         logger.info(
-            "调用即梦 taskId=%s modelKey=%s provider=%s style=%s prompt_len=%d imageUrl=%s",
+            "调用即梦 taskId=%s modelKey=%s provider=%s prompt_len=%d hasImage=%s",
             message.taskId,
             model.key,
             provider.name,
-            message.style,
             len(prompt),
-            message.imageUrl,
+            bool(message.imageUrl),
         )
 
         client = self._get_client(provider)
@@ -84,7 +184,6 @@ class JimengProvider(ImageProvider):
             image_url=message.imageUrl.strip(),
             scale=scale,
             force_single=force_single,
-            return_url=return_url,
         )
         logger.info("即梦任务已提交 taskId=%s jimeng_task_id=%s", message.taskId, jimeng_task_id)
 
@@ -112,15 +211,13 @@ class JimengProvider(ImageProvider):
         prompt: str,
         image_url: str,
         scale: float,
-        force_single: int,
-        return_url: bool,
+        force_single: bool,
     ) -> str:
         form: dict[str, Any] = {
             "req_key": model.req_key,
             "prompt": prompt,
             "scale": scale,
             "force_single": force_single,
-            "req_json": JimengProvider._req_json(return_url),
         }
         if image_url:
             form["image_urls"] = [image_url]
@@ -197,7 +294,7 @@ class JimengProvider(ImageProvider):
                 retryable_exceptions=(requests.RequestException, NonRetryableError),
             )
         except Exception as exc:
-            raise NonRetryableError(f"下载即梦结果图失败: {exc}") from exc
+            raise NonRetryableError("JIMENG_RESULT_DOWNLOAD_FAILED") from exc
 
     @staticmethod
     def _to_png_bytes(raw_bytes: bytes) -> bytes:
