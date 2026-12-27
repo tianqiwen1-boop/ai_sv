@@ -67,6 +67,7 @@ class ImageStorage:
                 Body=image_bytes,
                 ContentType="image/png",
                 ACL="private" if is_beta else "public-read",
+                **({"CacheControl": "private, no-store"} if is_beta else {}),
             )
 
         try:

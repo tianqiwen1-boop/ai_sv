@@ -98,6 +98,20 @@ class SeedreamRouteRegistryTests(unittest.TestCase):
                 source_bytes=png() if source is None else source, deadline_epoch=time.time() + 60,
             )
 
+    def test_private_beta_assets_are_not_cacheable(self):
+        from app.storage import ImageStorage
+        settings = replace(self.config().storage, access_key="test-only", secret_key="test-only")
+        with patch("app.storage.boto3.client") as client:
+            client.return_value.generate_presigned_url.return_value = "https://synthetic.invalid/image"
+            storage = ImageStorage(settings)
+            for variant in ("beta-source", "beta-preview", "beta-pattern-source"):
+                stored = storage.upload_png("synthetic_task", png(), variant)
+                args = client.return_value.put_object.call_args.kwargs
+                self.assertEqual(args["Key"], stored.key)
+                self.assertEqual(args["ACL"], "private")
+                self.assertEqual(args["CacheControl"], "private, no-store")
+                self.assertEqual(client.return_value.generate_presigned_url.call_args.kwargs["Params"]["Key"], stored.key)
+
     def test_two_explicit_bindings(self):
         self.assertEqual(tuple(SEEDREAM_ROUTES), ("seedream-4-5", "seedream-5-0-pro"))
         self.assertIs(seedream_route("seedream-4-5"), OLD_SEEDREAM_ROUTE)
