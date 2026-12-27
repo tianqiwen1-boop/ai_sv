@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 
 from app.errors import ConfigError, NonRetryableError
-from app.seedream_routes import OLD_SEEDREAM_ROUTE
+from app.seedream_routes import OLD_SEEDREAM_ROUTE, seedream_route, require_window
 
 _ENV_PATTERN = re.compile(r"\$\{([^}:]+)(?::([^}]*))?\}")
 
@@ -480,14 +480,18 @@ def validate_config(config: AppConfig) -> None:
             ).rstrip("/") != OLD_SEEDREAM_ROUTE.base_url:
                 missing.append("enabled seedream requires exact official Ark endpoint")
             if provider.type == "seedream":
-                seedream_beta_model = config.models.get(OLD_SEEDREAM_ROUTE.alias)
-                if (
-                    seedream_beta_model is None
-                    or not seedream_beta_model.enabled
-                    or seedream_beta_model.provider != provider.name
-                    or seedream_beta_model.req_key != OLD_SEEDREAM_ROUTE.remote_model
-                ):
-                    missing.append("enabled seedream requires fixed seedream-4-5 model route")
+                routes = [m for m in config.models.values() if m.provider == provider.name and m.enabled]
+                if len(routes) != 1:
+                    missing.append("enabled seedream requires exactly one versioned model")
+                for selected in routes:
+                    try:
+                        route = seedream_route(selected.key)
+                        if (selected.req_key != route.remote_model
+                                or selected.extra.get("remote_model", route.remote_model) != route.remote_model):
+                            raise NonRetryableError("ROUTE_MISMATCH")
+                        require_window(route, selected.extra)
+                    except NonRetryableError:
+                        missing.append("enabled seedream requires a fixed model, valid cost and active UTC window")
             for model in config.models.values():
                 if model.provider == provider.name and model.enabled and provider.type in {"jimeng", "retrodiffusion"}:
                     try:

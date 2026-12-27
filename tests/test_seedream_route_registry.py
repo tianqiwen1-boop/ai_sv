@@ -1,4 +1,4 @@
-"""Offline old-contract checks. No credentials, sockets, services or database.
+"""Offline versioned contract checks. No credentials, sockets, services or database.
 
 Run using the already-installed ai_sv virtualenv, with -I -B; this file pins
 its import root so it cannot silently test a different checkout's app package.
@@ -34,7 +34,8 @@ from app.generator import ImageGenerator
 from app.models import GenerateMessage
 from app.pattern_source_policy import PIXEL_EXACT_V2, RESIZE_V1, task_config
 from app.providers.seedream import SeedreamProvider
-from app.seedream_routes import OLD_SEEDREAM_ROUTE, SEEDREAM_ROUTES, seedream_route
+from app.seedream_routes import OLD_SEEDREAM_ROUTE, PRO_SEEDREAM_ROUTE, SEEDREAM_ROUTES, seedream_route
+from datetime import datetime, timezone
 
 
 def png(width=64, height=32):
@@ -47,6 +48,8 @@ class SeedreamRouteRegistryTests(unittest.TestCase):
     def setUp(self):
         self.guards = ExitStack()
         self.addCleanup(self.guards.close)
+        self.now = self.guards.enter_context(patch("app.seedream_routes._now",
+                                                   return_value=datetime(2026, 11, 1, tzinfo=timezone.utc)))
         self.guards.enter_context(patch.dict(os.environ, {}, clear=True))
         self.guards.enter_context(patch("socket.socket", side_effect=AssertionError("offline: socket forbidden")))
         self.guards.enter_context(patch("socket.create_connection", side_effect=AssertionError("offline: connection forbidden")))
@@ -68,6 +71,7 @@ class SeedreamRouteRegistryTests(unittest.TestCase):
 
     def config(self, **overrides):
         values = {
+            "SEEDREAM_LEGACY_ENABLED": "true",
             "CALLBACK_URL": "https://callback.example.test/ai/callback", "AI_CALLBACK_TOKEN": "offline-dummy",
             "S3_ACCESS_KEY": "offline-dummy", "S3_SECRET_KEY": "offline-dummy",
             "S3_BUCKET": "offline-dummy", "S3_PUBLIC_BASE_URL": "https://storage.example.test",
@@ -94,8 +98,8 @@ class SeedreamRouteRegistryTests(unittest.TestCase):
                 source_bytes=png() if source is None else source, deadline_epoch=time.time() + 60,
             )
 
-    def test_only_one_explicit_old_binding(self):
-        self.assertEqual(tuple(SEEDREAM_ROUTES), ("seedream-4-5",))
+    def test_two_explicit_bindings(self):
+        self.assertEqual(tuple(SEEDREAM_ROUTES), ("seedream-4-5", "seedream-5-0-pro"))
         self.assertIs(seedream_route("seedream-4-5"), OLD_SEEDREAM_ROUTE)
         self.assertEqual(OLD_SEEDREAM_ROUTE.remote_model, "doubao-seedream-4-5-251128")
         self.assertEqual(OLD_SEEDREAM_ROUTE.provider_type, "seedream")
@@ -153,7 +157,7 @@ class SeedreamRouteRegistryTests(unittest.TestCase):
         self.assertEqual((model.extra["size"], model.extra["response_format"], model.extra["output_format"]), ("2K", "b64_json", "png"))
         self.assertEqual((model.extra["estimated_cost"], model.extra["currency"]), ("0.25", "CNY"))
         model.req_key = "unknown-current-contract"
-        with self.assertRaisesRegex(ConfigError, "enabled seedream requires fixed seedream-4-5 model route"):
+        with self.assertRaisesRegex(ConfigError, "enabled seedream requires a fixed model"):
             validate_config(config)
 
     def test_cartoon_style_uses_same_old_binding_and_estimate(self):
@@ -332,6 +336,91 @@ class SeedreamRouteRegistryTests(unittest.TestCase):
     def test_ledger_claimedexpiry_file_is_byte_for_byte_pinned(self):
         self.assertEqual(hashlib.sha256((ROOT / "app" / "beta_ledger.py").read_bytes()).hexdigest(),
                          "3b9b04d7529c2669f1410b6f717d3f20c470d378d889327f274558de77e068d4")
+
+
+    def pro(self, **extra):
+        model = ModelConfig(PRO_SEEDREAM_ROUTE.alias, "seedream", True, PRO_SEEDREAM_ROUTE.remote_model,
+                            {"style_enabled": True, "estimated_cost": "0.30", "currency": "CNY",
+                             "window_end": "2026-12-10T00:00:00Z", **extra})
+        return model, self.message.model_copy(update={"modelKey": model.key})
+
+    def test_pro_defaults_off_and_versioned_config_rejects_ambiguous_changes(self):
+        self.assertFalse(self.config().models[PRO_SEEDREAM_ROUTE.alias].enabled)
+        args = dict(TEMP_BETA_ENABLED="true", TEMP_BETA_LOCAL_MODE="true", SEEDREAM_ENABLED="true",
+                    ARK_API_KEY=test_ark_value, AI_BETA_DEFAULT_MODEL=PRO_SEEDREAM_ROUTE.alias,
+                    SEEDREAM_LEGACY_ENABLED="false", SEEDREAM_PRO_ENABLED="true",
+                    SEEDREAM_PRO_WINDOW_END="2026-12-10T00:00:00Z", AI_STYLE_CARTOON_ENABLED="true")
+        model, provider = self.config(**args).get_model_with_provider(None)
+        self.assertEqual(model.req_key, "doubao-seedream-5-0-pro-260628")
+        self.assertEqual(provider.type, "seedream")
+        self.assertEqual(model.extra["estimated_cost"], "0.30")
+        for changes in (dict(SEEDREAM_PRO_ENABLED="false"), dict(SEEDREAM_LEGACY_ENABLED="true"),
+                        dict(SEEDREAM_PRO_WINDOW_END=""), dict(SEEDREAM_PRO_ESTIMATED_COST="0.25")):
+            with self.subTest(keys=tuple(changes)), self.assertRaises(ConfigError):
+                self.config(**{**args, **changes})
+
+    def test_pro_inline_one_result_matches_ratio_and_preserves_frozen_prompt(self):
+        import base64
+        model, message = self.pro()
+        for sw, sh in ((64, 64), (64, 32), (32, 512), (512, 32)):
+            w, h = round(1536 * math.sqrt(sw/sh)), round(1536 * math.sqrt(sh/sw))
+            job = self.submit(message=message, model=model, source=png(sw, sh),
+                              body={"model":model.req_key, "data":[{"b64_json":base64.b64encode(png(w,h)).decode()}]})
+            self.assertEqual(job.status, "SUCCEEDED")
+            request = self.last_session.post
+            request.assert_called_once()
+            self.assertFalse(request.call_args.kwargs["allow_redirects"])
+            data = request.call_args.kwargs["json"]
+            self.assertEqual(data["model"], model.req_key)
+            self.assertEqual(data["prompt"], style_prompt(self.message))
+            self.assertTrue(data["image"].startswith("data:image/png;base64,"))
+            self.assertEqual((data["size"], data["response_format"], data["sequential_image_generation"], data["stream"]),
+                             (f"{w}x{h}", "b64_json", "disabled", False))
+            self.assertTrue(921600 <= w*h <= 2610000)
+
+    def test_expired_legacy_never_falls_through_to_pro(self):
+        self.now.return_value = datetime(2026,11,24,6,tzinfo=timezone.utc)
+        with self.assertRaisesRegex(NonRetryableError, "^PROVIDER_DISABLED$"):
+            self.submit()
+        self.last_session.post.assert_not_called()
+        model, _ = self.pro()
+        with self.assertRaisesRegex(NonRetryableError, "^ROUTE_MISMATCH$"):
+            self.submit(model=model)
+        self.last_session.post.assert_not_called()
+
+    def test_pro_window_rechecked_immediately_before_post(self):
+        model, message = self.pro()
+        self.now.side_effect = [datetime(2026,12,9,tzinfo=timezone.utc),datetime(2026,12,10,tzinfo=timezone.utc)]
+        with self.assertRaisesRegex(NonRetryableError, "^PROVIDER_DISABLED$"):
+            self.submit(model=model,message=message)
+        self.last_session.post.assert_not_called()
+
+    def test_pro_rejects_bad_windows_estimates_and_unversioned_requests(self):
+        for changes in ({"window_end":None},{"window_end":"2026-12-01"},{"window_end":"2026-12-99T00:00:00Z"},
+                        {"window_end":"2026-11-01T00:00:00Z"},{"window_end":"2027-01-02T00:00:00+08:00"},
+                        {"size":"2K"},{"estimated_cost":"0.01"},{"estimated_cost":"NaN"},{"currency":"USD"}):
+            with self.subTest(changes=changes),self.assertRaises(NonRetryableError):
+                model,message=self.pro(**changes)
+                self.submit(model=model,message=message)
+            self.last_session.post.assert_not_called()
+        model,message=self.pro()
+        for changes in ({"styleKey":None},{"modelKey":None},{"providerKey":None},{"modelKey":"seedream-4-5"}):
+            with self.subTest(changes=changes),self.assertRaisesRegex(NonRetryableError, "^ROUTE_MISMATCH$"):
+                self.submit(model=model,message=message.model_copy(update=changes))
+            self.last_session.post.assert_not_called()
+
+    def test_pro_ambiguous_paid_submit_has_no_automatic_retry(self):
+        model,message=self.pro()
+        for status, body in ((408,None),(202,None),(502,None),(200,{"data":[]}),
+                             (200,{"data":[{"b64_json":"broken"}]}),(200,{"data":[{},{}]}),
+                             (200,{"model":"other","data":[{}]}),(200,None)):
+            with self.subTest(status=status),self.assertRaisesRegex(NonRetryableError,"^PROVIDER_SUBMIT_UNCERTAIN$"):
+                self.submit(model=model,message=message,status=status,body=body)
+            self.last_session.post.assert_called_once()
+        self.now.return_value=datetime(2026,12,11,tzinfo=timezone.utc)
+        with self.assertRaisesRegex(NonRetryableError,"^PROVIDER_DISABLED$"):
+            self.submit(model=model,message=message)
+        self.last_session.post.assert_not_called()
 
 
 if __name__ == "__main__":

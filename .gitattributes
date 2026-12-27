@@ -1,0 +1,8 @@
+# Preserve the audited ledger and image recipe across Windows checkouts.
+app/beta_ledger.py text eol=lf
+app/seedream_routes.py text eol=lf
+config/config.beta.yaml text eol=lf
+Dockerfile.beta text eol=lf
+requirements-beta.txt text eol=lf
+*.ttf binary
+*.png binary

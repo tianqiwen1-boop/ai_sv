@@ -31,7 +31,7 @@ from app.prompt import (
 )
 from app.providers.base import ImageProvider, ProviderCapabilities, ProviderJob
 from app.retry import retry_call
-from app.seedream_routes import OLD_SEEDREAM_ROUTE, seedream_route
+from app.seedream_routes import OLD_SEEDREAM_ROUTE, PRO_SEEDREAM_ROUTE, seedream_route, require_window
 from app.task_deadline import remaining_budget_seconds
 
 logger = logging.getLogger(__name__)
@@ -129,11 +129,11 @@ class SeedreamProvider(ImageProvider):
         size = str(model.extra.get("size", route.default_size)).strip().upper()
         if size not in route.allowed_sizes:
             raise NonRetryableError("PROVIDER_CAPABILITY_UNSUPPORTED")
-        if message.patternSizingMode in {"AUTO_DETAIL_V1", "AUTO_CRAFT_V2", "AUTO_CONTINUOUS_V3"}:
-            # Seedream 4.5 supports explicit widthxheight at 3,686,400..16,777,216
-            # pixels and 1:16..16:1. Keep the existing ~2K pixel/cost tier while
-            # preserving the normalized source ratio, rather than asking the
-            # model to choose a canvas from the resolution label alone.
+        explicit = route is PRO_SEEDREAM_ROUTE or message.patternSizingMode in {
+            "AUTO_DETAIL_V1", "AUTO_CRAFT_V2", "AUTO_CONTINUOUS_V3",
+        }
+        if explicit:
+            # Preserve the normalized source ratio within the contract's pixel tier.
             with Image.open(io.BytesIO(normalized_source)) as source_image:
                 ratio = source_image.width / source_image.height
             if not 1 / route.max_aspect_ratio <= ratio <= route.max_aspect_ratio:
@@ -175,6 +175,7 @@ class SeedreamProvider(ImageProvider):
         session.trust_env = False
         response = None
         try:
+            require_window(route, model.extra)
             response = session.post(
                 self.OFFICIAL_BETA_ENDPOINT,
                 headers={
@@ -190,7 +191,7 @@ class SeedreamProvider(ImageProvider):
                 raise NonRetryableError("PROVIDER_AUTH_FAILED")
             if response.status_code == 429:
                 raise NonRetryableError("PROVIDER_RATE_LIMITED")
-            if 500 <= response.status_code <= 599:
+            if response.status_code in {202, 408, 504} or 500 <= response.status_code <= 599:
                 # Ark or an intermediate gateway may fail after accepting the request.
                 raise NonRetryableError("PROVIDER_SUBMIT_UNCERTAIN")
             if response.status_code != 200:
@@ -206,6 +207,11 @@ class SeedreamProvider(ImageProvider):
                 if len(raw_response) > response_limit:
                     raise NonRetryableError("IMAGE_TOO_LARGE")
             body = json.loads(bytes(raw_response).decode("utf-8"))
+            if route is PRO_SEEDREAM_ROUTE and (
+                not isinstance(body, dict) or body.get("model", remote_model) != remote_model
+                or not isinstance(body.get("data"), list) or len(body["data"]) != 1
+            ):
+                raise NonRetryableError("PROVIDER_SUBMIT_UNCERTAIN")
             encoded = self._extract_beta_b64(body)
             if len(encoded) > response_limit:
                 raise NonRetryableError("IMAGE_TOO_LARGE")
@@ -214,7 +220,7 @@ class SeedreamProvider(ImageProvider):
                 raise NonRetryableError("PROVIDER_EMPTY_RESULT")
             if len(result) > self._download_config.max_bytes:
                 raise NonRetryableError("IMAGE_TOO_LARGE")
-            if message.patternSizingMode in {"AUTO_DETAIL_V1", "AUTO_CRAFT_V2", "AUTO_CONTINUOUS_V3"}:
+            if explicit:
                 try:
                     with Image.open(io.BytesIO(result)) as actual:
                         if actual.size != (width, height):
@@ -224,14 +230,20 @@ class SeedreamProvider(ImageProvider):
             normalized = normalize_pattern_source(result, self._download_config)
             remaining_budget_seconds(deadline_epoch)
             return ProviderJob(message.taskId, status="SUCCEEDED", image=normalized)
-        except NonRetryableError:
+        except NonRetryableError as exc:
+            # HTTP 200 + undecodable, wrong model, wrong count or wrong dimensions
+            # cannot prove non-billing. Keep the original hold for reconciliation.
+            if (route is PRO_SEEDREAM_ROUTE and response is not None
+                    and response.status_code == 200):
+                raise NonRetryableError("PROVIDER_SUBMIT_UNCERTAIN") from exc
             raise
         except requests.RequestException as exc:
             # A transport failure cannot prove that Ark did not accept/bill the
             # request.  The ledger terminalizes this task; no automatic resubmit.
             raise NonRetryableError("PROVIDER_SUBMIT_UNCERTAIN") from exc
         except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
-            raise NonRetryableError("PROVIDER_FAILED") from exc
+            code = "PROVIDER_SUBMIT_UNCERTAIN" if route is PRO_SEEDREAM_ROUTE else "PROVIDER_FAILED"
+            raise NonRetryableError(code) from exc
         finally:
             if response is not None:
                 response.close()

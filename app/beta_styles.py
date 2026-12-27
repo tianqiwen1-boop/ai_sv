@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from app.beta_prompts import (CRAFT_RULES, CRAFT_SIZING_MODES, SUBJECT_ISOLATION_RECIPE, SUBJECT_ISOLATION_RULES,
                              mode_prompt, subject_isolation, subject_mode)
 from app.errors import NonRetryableError
-from app.seedream_routes import OLD_SEEDREAM_ROUTE
+from app.seedream_routes import OLD_SEEDREAM_ROUTE, PRO_SEEDREAM_ROUTE, require_window, seedream_route
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,9 @@ class BetaStyle:
     currency: str
     estimate: float
 
+
+PRO_CARTOON = BetaStyle(PRO_SEEDREAM_ROUTE.provider_type, PRO_SEEDREAM_ROUTE.alias,
+                        PRO_SEEDREAM_ROUTE.remote_model, "CNY", 0.30)
 
 STYLES = {
     "cartoon": BetaStyle(OLD_SEEDREAM_ROUTE.provider_type, OLD_SEEDREAM_ROUTE.alias,
@@ -74,11 +77,19 @@ def validate_style_route(message, model, provider, *, local_mock=False):
         if (message.generationRecipeVersion != SUBJECT_ISOLATION_RECIPE
                 or message.patternSizingMode not in CRAFT_SIZING_MODES or message.styleKey not in STYLES):
             raise NonRetryableError("ROUTE_MISMATCH")
+    if provider.type == "seedream":
+        route = seedream_route(model.key)
+        if (message.modelKey != model.key or model.req_key != route.remote_model
+                or provider.name != model.provider or message.providerKey != provider.name):
+            raise NonRetryableError("ROUTE_MISMATCH")
+        require_window(route, model.extra)
     if message.styleKey is None:
-        if model.key == "rd-plus-retro":
+        if model.key in {"rd-plus-retro", PRO_SEEDREAM_ROUTE.alias}:
             raise NonRetryableError("ROUTE_MISMATCH")
         return
     style = style_for_key(message.styleKey)
+    if message.styleKey == "cartoon" and model.key == PRO_SEEDREAM_ROUTE.alias:
+        style = PRO_CARTOON
     if subject_mode(message) not in _SUBJECTS:
         raise NonRetryableError("ROUTE_MISMATCH")
     if any(str(value or "").strip() for value in (message.userPrompt, message.promptTemplate, message.negativePromptTemplate)):

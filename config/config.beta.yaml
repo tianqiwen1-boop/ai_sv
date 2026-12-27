@@ -103,9 +103,24 @@ models:
       timeout_seconds: 240
       estimated_cost: ${JIMENG_ESTIMATED_COST:}
       currency: CNY
+  seedream-5-0-pro:
+    provider: seedream
+    enabled: ${SEEDREAM_PRO_ENABLED:false}
+    req_key: doubao-seedream-5-0-pro-260628
+    extra:
+      style_enabled: ${AI_STYLE_CARTOON_ENABLED:false}
+      window_end: ${SEEDREAM_PRO_WINDOW_END:}
+      size: 1.5K
+      output_format: png
+      response_format: b64_json
+      watermark: false
+      sequential_image_generation: disabled
+      timeout_seconds: 180
+      estimated_cost: ${SEEDREAM_PRO_ESTIMATED_COST:0.30}
+      currency: CNY
   seedream-4-5:
     provider: seedream
-    enabled: true
+    enabled: ${SEEDREAM_LEGACY_ENABLED:false}
     req_key: doubao-seedream-4-5-251128
     extra:
       # New style requests have an independent gate; legacy no-style tasks

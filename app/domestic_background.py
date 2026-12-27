@@ -19,6 +19,7 @@ import requests
 from PIL import Image
 
 from app.beta_images import normalize_pattern_source, validate_image_url
+from app.seedream_routes import SEEDREAM_ROUTES
 from app.errors import ConfigError, NonRetryableError
 from app.task_deadline import remaining_budget_seconds
 
@@ -55,7 +56,7 @@ def prepare_background_removal(message, config, provider):
             raise NonRetryableError("ROUTE_MISMATCH")
         return None
     if (message.backgroundRemovalRecipe != RECIPE or provider.type != "seedream"
-            or message.styleKey != "cartoon" or message.modelKey != "seedream-4-5"
+            or message.styleKey != "cartoon" or message.modelKey not in SEEDREAM_ROUTES
             or message.generationRecipeVersion != "SUBJECT_ISOLATION_V1"
             or message.patternSizingMode != "AUTO_CONTINUOUS_V3"
             or message.workflowCostLimitCnyMicros is None):
